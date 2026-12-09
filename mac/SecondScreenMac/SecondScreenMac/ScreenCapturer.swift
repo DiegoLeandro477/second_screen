@@ -30,16 +30,13 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let sampleQueue = DispatchQueue(label: "second.screen.capture.samples")
 
     /// Finds the display and configures the capture. Returns the video size.
-    /// Step 1 (MVP): captures the MAIN display (mirroring).
-    /// Step 3: this is where we will pick the VIRTUAL display instead.
-    func prepare(framesPerSecond: Int) async throws -> CaptureSize {
-        let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let selectedDisplay = shareableContent.displays.first else {
-            throw ScreenCapturerError.noDisplayFound
-        }
+    /// The image is scaled to outputSize (the phone screen), so the phone never
+    /// receives more pixels than it can show and its decoder stays within limits.
+    func prepare(displayID: CGDirectDisplayID, outputSize: CaptureSize, framesPerSecond: Int) async throws -> CaptureSize {
+        let selectedDisplay = try await findDisplay(displayID: displayID)
 
         // H.264 needs even width and height. "& ~1" removes 1 if the number is odd.
-        let captureSize = CaptureSize(width: selectedDisplay.width & ~1, height: selectedDisplay.height & ~1)
+        let captureSize = CaptureSize(width: outputSize.width & ~1, height: outputSize.height & ~1)
 
         let contentFilter = SCContentFilter(display: selectedDisplay, excludingWindows: [])
         let configuration = SCStreamConfiguration()
@@ -54,6 +51,19 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         stream = newStream
         return captureSize
+    }
+
+    /// A display that was just created (our virtual one) takes a moment to appear
+    /// in ScreenCaptureKit, so keep looking for up to 3 seconds.
+    private func findDisplay(displayID: CGDirectDisplayID) async throws -> SCDisplay {
+        for _ in 0..<30 {
+            let shareableContent = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if let display = shareableContent.displays.first(where: { $0.displayID == displayID }) {
+                return display
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw ScreenCapturerError.noDisplayFound
     }
 
     func startCapture() async throws {

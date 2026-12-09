@@ -19,6 +19,10 @@ final class NetworkServer {
     var onClientConnected: (() -> Void)?
     var onKeyFrameNeeded: (() -> Void)?
     var onStatusChanged: ((String) -> Void)?
+    /// The listening port could not be opened or stopped working: the stream must stop.
+    var onServerFailed: ((String) -> Void)?
+    /// A message from the phone (type, payload). Called on the network queue.
+    var onMessageReceived: ((UInt8, Data) -> Void)?
 
     private let port: NWEndpoint.Port
     private let networkQueue = DispatchQueue(label: "second.screen.network.server")
@@ -29,6 +33,9 @@ final class NetworkServer {
     private var pendingSendCount = 0
     private var isWaitingForKeyFrame = true
     private let maximumPendingSends = 3
+    // Phone messages are tiny (touch = 9 bytes); anything huge means a broken stream.
+    private let maximumIncomingPayloadBytes = 64 * 1024
+    private let messageHeaderLength = 5
 
     init(port: UInt16) {
         self.port = NWEndpoint.Port(rawValue: port)!
@@ -38,6 +45,8 @@ final class NetworkServer {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true // Send small packets right away (lower latency).
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        // Lets Start work right after Stop, while the old socket is still closing.
+        parameters.allowLocalEndpointReuse = true
 
         let newListener = try NWListener(using: parameters, on: port)
         newListener.stateUpdateHandler = { [weak self] state in
@@ -46,7 +55,7 @@ final class NetworkServer {
             case .ready:
                 self.onStatusChanged?("Waiting for the phone on port \(self.port.rawValue)")
             case .failed(let error):
-                self.onStatusChanged?("Server failed: \(error)")
+                self.onServerFailed?("Server failed: \(error)")
             default:
                 break
             }
@@ -58,12 +67,14 @@ final class NetworkServer {
         listener = newListener
     }
 
+    /// Synchronous on purpose: when this returns the port is released,
+    /// so pressing Start again right away does not fail with "address already in use".
     func stop() {
-        networkQueue.async { [weak self] in
-            self?.listener?.cancel()
-            self?.activeConnection?.cancel()
-            self?.listener = nil
-            self?.activeConnection = nil
+        networkQueue.sync {
+            listener?.cancel()
+            activeConnection?.cancel()
+            listener = nil
+            activeConnection = nil
         }
     }
 
@@ -110,6 +121,7 @@ final class NetworkServer {
             case .ready:
                 self.onStatusChanged?("Phone connected: \(connection.endpoint)")
                 self.onClientConnected?()
+                self.receiveNextMessage(on: connection)
             case .failed, .cancelled:
                 if self.activeConnection === connection {
                     self.activeConnection = nil
@@ -120,5 +132,33 @@ final class NetworkServer {
             }
         }
         connection.start(queue: networkQueue)
+    }
+
+    // Runs on networkQueue. Reads one [type][length][payload] message, then calls itself again.
+    private func receiveNextMessage(on connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: messageHeaderLength,
+                           maximumLength: messageHeaderLength) { [weak self, weak connection] header, _, _, error in
+            guard let self, let connection, error == nil,
+                  let header, header.count == self.messageHeaderLength else { return }
+            let headerBytes = [UInt8](header)
+            let messageType = headerBytes[0]
+            let payloadLength = headerBytes[1...4].reduce(0) { ($0 << 8) | Int($1) }
+            guard payloadLength <= self.maximumIncomingPayloadBytes else {
+                connection.cancel()
+                return
+            }
+            if payloadLength == 0 {
+                self.onMessageReceived?(messageType, Data())
+                self.receiveNextMessage(on: connection)
+                return
+            }
+            connection.receive(minimumIncompleteLength: payloadLength,
+                               maximumLength: payloadLength) { [weak self, weak connection] payload, _, _, error in
+                guard let self, let connection, error == nil,
+                      let payload, payload.count == payloadLength else { return }
+                self.onMessageReceived?(messageType, payload)
+                self.receiveNextMessage(on: connection)
+            }
+        }
     }
 }

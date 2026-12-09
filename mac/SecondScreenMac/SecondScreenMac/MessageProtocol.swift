@@ -39,3 +39,43 @@ enum MessageBuilder {
         withUnsafeBytes(of: &bigEndianValue) { data.append(contentsOf: $0) }
     }
 }
+
+// MARK: - Phone → Mac
+
+/// Messages sent from the phone to the Mac. Same layout: [type][length][payload].
+/// Numbers start at 20 so they are never confused with Mac → phone messages.
+enum ClientMessageType: UInt8 {
+    /// Payload (9 bytes): action UInt8 (0 down, 1 move, 2 up)
+    /// + x Float32 + y Float32, big-endian, from 0 to 1 relative to the video.
+    case touchEvent = 20
+}
+
+/// One finger event from the phone. Coordinates are relative (0...1),
+/// so the phone does not need to know the Mac display resolution.
+struct TouchEvent {
+    enum Action: UInt8 {
+        case down = 0
+        case move = 1
+        case up = 2
+    }
+
+    let action: Action
+    let normalizedX: Double
+    let normalizedY: Double
+
+    init?(payload: Data) {
+        let bytes = [UInt8](payload)
+        guard bytes.count == 9, let action = Action(rawValue: bytes[0]) else { return nil }
+        self.action = action
+        normalizedX = Double(Self.readBigEndianFloat(bytes, offset: 1))
+        normalizedY = Double(Self.readBigEndianFloat(bytes, offset: 5))
+    }
+
+    private static func readBigEndianFloat(_ bytes: [UInt8], offset: Int) -> Float {
+        let bitPattern = UInt32(bytes[offset]) << 24
+            | UInt32(bytes[offset + 1]) << 16
+            | UInt32(bytes[offset + 2]) << 8
+            | UInt32(bytes[offset + 3])
+        return Float(bitPattern: bitPattern)
+    }
+}

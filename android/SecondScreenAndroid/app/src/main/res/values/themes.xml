@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- No action bar: the Mac video uses the whole screen. -->
-    <style name="Theme.SecondScreen" parent="Theme.AppCompat.NoActionBar">
+    <!-- No action bar: the Mac video uses the whole screen.
+         Light theme: dark text, because the connection panel has a white background. -->
+    <style name="Theme.SecondScreen" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowBackground">@android:color/black</item>
     </style>
 </resources>

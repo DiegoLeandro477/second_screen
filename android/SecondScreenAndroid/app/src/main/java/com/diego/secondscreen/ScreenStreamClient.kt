@@ -4,11 +4,16 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.view.Surface
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,6 +34,11 @@ class ScreenStreamClient(
     @Volatile private var socket: Socket? = null
     private var receiveThread: Thread? = null
 
+    // Android forbids network writes on the UI thread, so touches are sent from this one thread
+    // (one thread also keeps the messages in order).
+    private val sendExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var socketOutputStream: DataOutputStream? = null
+
     // Only used on the receive thread.
     private var videoDecoder: MediaCodec? = null
     private var videoWidth = 0
@@ -47,6 +57,7 @@ class ScreenStreamClient(
 
     fun stop() {
         isRunning = false
+        sendExecutor.shutdownNow()
         try { socket?.close() } catch (_: Exception) {}
         receiveThread?.join(1000) // Wait so the decoder is released before the surface is destroyed.
         receiveThread = null
@@ -60,6 +71,7 @@ class ScreenStreamClient(
             newSocket.tcpNoDelay = true
             newSocket.connect(InetSocketAddress(serverAddress, serverPort), CONNECTION_TIMEOUT_MILLISECONDS)
             onStatusChanged("Connected. Waiting for video...")
+            socketOutputStream = DataOutputStream(BufferedOutputStream(newSocket.getOutputStream()))
 
             val inputStream = DataInputStream(BufferedInputStream(newSocket.getInputStream(), 1 shl 16))
             while (isRunning) {
@@ -75,11 +87,39 @@ class ScreenStreamClient(
         } catch (exception: Exception) {
             if (isRunning) onStatusChanged("Disconnected: ${exception.message}")
         } finally {
+            sendExecutor.shutdownNow() // Also when the connection drops by itself, so the thread ends.
             releaseDecoder()
             try { socket?.close() } catch (_: Exception) {}
             val endedUnexpectedly = isRunning
             isRunning = false
             if (endedUnexpectedly) onDisconnected()
+        }
+    }
+
+    /**
+     * Sends one finger event to the Mac. [normalizedX] and [normalizedY] go from 0 to 1
+     * relative to the video, so the phone does not need to know the Mac resolution.
+     * Safe to call from the UI thread.
+     */
+    fun sendTouchEvent(action: Int, normalizedX: Float, normalizedY: Float) {
+        val outputStream = socketOutputStream ?: return
+        if (!isRunning) return
+        try {
+            sendExecutor.execute {
+                try {
+                    // DataOutputStream writes big-endian, like the Mac expects.
+                    outputStream.writeByte(MESSAGE_TYPE_TOUCH_EVENT)
+                    outputStream.writeInt(TOUCH_EVENT_PAYLOAD_BYTES)
+                    outputStream.writeByte(action)
+                    outputStream.writeFloat(normalizedX)
+                    outputStream.writeFloat(normalizedY)
+                    outputStream.flush() // Send now: a touch that waits in a buffer feels laggy.
+                } catch (_: IOException) {
+                    // The receive loop notices the broken connection and reports it.
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // stop() was called meanwhile: nothing to send.
         }
     }
 
@@ -185,6 +225,13 @@ class ScreenStreamClient(
         private const val MESSAGE_TYPE_PICTURE_PARAMETER_SET = 3
         private const val MESSAGE_TYPE_VIDEO_DELTA_FRAME = 4
         private const val MESSAGE_TYPE_VIDEO_KEY_FRAME = 5
+
+        // Phone → Mac (must match ClientMessageType in MessageProtocol.swift).
+        private const val MESSAGE_TYPE_TOUCH_EVENT = 20
+        private const val TOUCH_EVENT_PAYLOAD_BYTES = 9
+        const val TOUCH_ACTION_DOWN = 0
+        const val TOUCH_ACTION_MOVE = 1
+        const val TOUCH_ACTION_UP = 2
 
         private const val CONNECTION_TIMEOUT_MILLISECONDS = 5000
         private const val INPUT_BUFFER_TIMEOUT_MILLISECONDS = 100L
